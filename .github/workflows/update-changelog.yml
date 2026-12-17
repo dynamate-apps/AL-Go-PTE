@@ -1,0 +1,484 @@
+name: Update Changelog
+
+on:
+  pull_request:
+    types:
+      - closed
+    branches:
+      - Production
+
+permissions:
+  contents: write
+  pull-requests: write
+  copilot-requests: write
+
+jobs:
+  update-changelog:
+    name: Generate changelog entry
+    if: github.event.pull_request.merged == true && !startsWith(github.event.pull_request.head.ref, 'changelog/')
+    runs-on: DOCKER001
+
+    steps:
+
+      # ------------------------------------------------------------
+      # Checkout repository
+      # ------------------------------------------------------------
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      # ------------------------------------------------------------
+      # Setup Node.js
+      # Copilot CLI requires Node.js 22+
+      # ------------------------------------------------------------
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      # ------------------------------------------------------------
+      # Install GitHub Copilot CLI
+      # ------------------------------------------------------------
+      - name: Install GitHub Copilot CLI
+        shell: pwsh
+        run: |
+          npm install -g @github/copilot
+
+          Write-Host "Copilot version:"
+          copilot --version
+
+      # ------------------------------------------------------------
+      # Get PR information
+      # ------------------------------------------------------------
+      - name: Get PR information
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          gh pr view $env:PR_NUMBER `
+            --json number,title,body,author,labels,baseRefName,headRefName,mergeCommit `
+            > pr.json
+
+          Write-Host "PR information:"
+          Get-Content pr.json
+
+      # ------------------------------------------------------------
+      # Determine exact PR commit range
+      # ------------------------------------------------------------
+      - name: Determine PR commit range
+        shell: pwsh
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          Write-Host "Base SHA : $env:BASE_SHA"
+          Write-Host "Merge SHA: $env:MERGE_SHA"
+
+          if ([string]::IsNullOrWhiteSpace($env:MERGE_SHA)) {
+            throw "Merge commit SHA is empty."
+          }
+
+          Write-Host ""
+          Write-Host "Changes introduced by PR:"
+          git diff --stat $env:BASE_SHA $env:MERGE_SHA
+
+      # ------------------------------------------------------------
+      # Generate changelog entry with Copilot
+      # ------------------------------------------------------------
+      - name: Generate changelog entry
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+
+          $prompt = @"
+          You are generating a changelog entry for a Microsoft Dynamics 365
+          Business Central AL repository.
+
+          Pull request:
+          #$env:PR_NUMBER $env:PR_TITLE
+
+          Base commit:
+          $env:BASE_SHA
+
+          Merge commit:
+          $env:MERGE_SHA
+
+          Your task is to analyse the ACTUAL CODE CHANGES introduced by this
+          pull request.
+
+          This is a Microsoft Dynamics 365 Business Central AL project.
+
+          IMPORTANT:
+
+          - Do NOT simply repeat the pull request title.
+          - Do NOT rely only on the pull request description.
+          - Inspect the actual git diff between the base commit and merge commit.
+          - Use git diff $env:BASE_SHA $env:MERGE_SHA.
+          - Inspect the relevant AL source files.
+          - Inspect surrounding code when necessary to understand the purpose
+            and functional impact of the change.
+          - Understand the Business Central objects involved.
+          - Determine what functionality was actually added, changed, fixed
+            or removed.
+          - Identify changes affecting end users, administrators, integrations
+            or developers.
+          - Pay particular attention to:
+              * Tables
+              * Table extensions
+              * Pages
+              * Page extensions
+              * Codeunits
+              * Reports
+              * API pages
+              * APIs
+              * Permissions
+              * Permission sets
+              * Database/schema changes
+              * Upgrade codeunits
+              * Install codeunits
+              * Events and subscribers
+              * Interfaces
+              * Enums
+              * Integrations
+              * App dependencies
+          - Identify potentially breaking changes.
+          - Ignore formatting-only changes.
+          - Ignore whitespace-only changes.
+          - Ignore simple variable renaming.
+          - Ignore comments unless they represent a meaningful functional change.
+          - Ignore refactoring unless it changes behaviour or is otherwise
+            important to developers.
+          - Do not invent functionality that is not present in the code.
+          - Keep the final summary concise and suitable for a software
+            release changelog.
+
+          Determine exactly ONE category:
+
+          feature
+          fix
+          improvement
+          breaking
+          technical
+          dependency
+          removed
+
+          Write the result to:
+
+          changelog-entry.json
+
+          The JSON MUST have exactly this structure:
+
+          {
+            "category": "feature",
+            "summary": "A concise description of the functional change."
+          }
+
+          Requirements for the summary:
+
+          - One or two sentences maximum.
+          - Describe the actual functional change.
+          - Explain the user/business impact where possible.
+          - Do not mention individual source files unless useful.
+          - Do not mention implementation details that are irrelevant to users
+            or developers.
+          - Do not start with phrases such as "This PR".
+          - Do not simply repeat the PR title.
+
+          Before generating the summary, inspect:
+
+          1. pr.json
+          2. git diff $env:BASE_SHA $env:MERGE_SHA
+          3. The relevant AL source files
+          4. Related code where necessary to understand the behaviour
+
+          Do not modify any source code.
+          Do not modify CHANGELOG.md.
+          Do not commit anything.
+          Do not push anything.
+
+          Only create changelog-entry.json.
+          "@
+
+          Write-Host "Running GitHub Copilot..."
+
+          copilot `
+            --prompt $prompt `
+            --allow-tool='shell(git:*)' `
+            --allow-tool=write `
+            --no-ask-user
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Copilot CLI failed with exit code $LASTEXITCODE"
+          }
+
+      # ------------------------------------------------------------
+      # Display generated result
+      # ------------------------------------------------------------
+      - name: Display generated changelog
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "changelog-entry.json")) {
+            throw "changelog-entry.json was not created by Copilot."
+          }
+
+          Write-Host ""
+          Write-Host "Generated changelog:"
+          Write-Host "===================="
+          Get-Content changelog-entry.json
+          Write-Host "===================="
+
+      # ------------------------------------------------------------
+      # Validate JSON
+      # ------------------------------------------------------------
+      - name: Validate changelog JSON
+        shell: pwsh
+        run: |
+
+          $data = Get-Content "changelog-entry.json" -Raw |
+            ConvertFrom-Json
+
+          if ($null -eq $data.category) {
+            throw "Missing category."
+          }
+
+          if ($null -eq $data.summary) {
+            throw "Missing summary."
+          }
+
+          $allowedCategories = @(
+            "feature",
+            "fix",
+            "improvement",
+            "breaking",
+            "technical",
+            "dependency",
+            "removed"
+          )
+
+          if ($data.category -notin $allowedCategories) {
+            throw "Invalid category: $($data.category)"
+          }
+
+          if ([string]::IsNullOrWhiteSpace($data.summary)) {
+            throw "Summary cannot be empty."
+          }
+
+          Write-Host "JSON validation successful."
+
+      # ------------------------------------------------------------
+      # Update CHANGELOG.md
+      # ------------------------------------------------------------
+      - name: Update CHANGELOG.md
+        shell: pwsh
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+
+          $data = Get-Content "changelog-entry.json" -Raw |
+            ConvertFrom-Json
+
+          $category = $data.category
+          $summary = $data.summary
+          $prNumber = $env:PR_NUMBER
+          $today = (Get-Date).ToString("yyyy-MM-dd")
+          $commits = git log --format="%h" "$env:BASE_SHA..$env:MERGE_SHA" --no-merges
+          $commitList = $commits -join ", "
+
+          $categoryNames = @{
+            "feature"     = "Features"
+            "fix"         = "Fixes"
+            "improvement" = "Improvements"
+            "breaking"    = "Breaking Changes"
+            "technical"  = "Technical"
+            "dependency" = "Dependencies"
+            "removed"    = "Removed"
+          }
+
+          $heading = $categoryNames[$category]
+
+          if (Test-Path "CHANGELOG.md") {
+            $content = Get-Content "CHANGELOG.md" -Raw
+          }
+          else {
+            $content = "# Changelog`r`n`r`n"
+          }
+
+          # ----------------------------------------------------------
+          # Ensure today's date section exists
+          # ----------------------------------------------------------
+
+          if ($content -notmatch "(?m)^## $([regex]::Escape($today))\s*$") {
+
+            $content = $content -replace `
+              "(?m)^# Changelog\s*", `
+              "# Changelog`r`n`r`n## $today`r`n"
+
+            if ($content -notmatch "(?m)^## $([regex]::Escape($today))\s*$") {
+              $content = "# Changelog`r`n`r`n## $today`r`n`r`n" + $content
+            }
+          }
+
+          $section = "### $heading"
+          $entry = "- $summary (#$prNumber) [$commitList]"
+
+          # ----------------------------------------------------------
+          # Find today's date section
+          # ----------------------------------------------------------
+
+          $dateSectionMatch = [regex]::Match(
+            $content,
+            "(?ms)^## $([regex]::Escape($today))\s*\r?\n.*?(?=^## |\z)"
+          )
+
+          if (-not $dateSectionMatch.Success) {
+            throw "Could not find date section."
+          }
+
+          $unreleased = $dateSectionMatch.Value
+
+          # ----------------------------------------------------------
+          # Add entry to existing category
+          # ----------------------------------------------------------
+
+          if ($unreleased -match "(?m)^### $([regex]::Escape($heading))\s*$") {
+
+            $sectionMatch = [regex]::Match(
+              $unreleased,
+              "(?ms)^### $([regex]::Escape($heading))\s*\r?\n"
+            )
+
+            $insertPosition =
+              $sectionMatch.Index + $sectionMatch.Length
+
+            $unreleased =
+              $unreleased.Insert(
+                $insertPosition,
+                "$entry`r`n"
+              )
+          }
+          else {
+
+            $unreleased = $unreleased.TrimEnd()
+
+            $unreleased +=
+              "`r`n`r`n$section`r`n`r`n$entry`r`n"
+          }
+
+          # ----------------------------------------------------------
+          # Replace date section
+          # ----------------------------------------------------------
+
+          $content =
+            $content.Remove(
+              $dateSectionMatch.Index,
+              $dateSectionMatch.Length
+            )
+
+          $content =
+            $content.Insert(
+              $dateSectionMatch.Index,
+              $unreleased.TrimEnd() + "`r`n`r`n"
+            )
+
+          Set-Content `
+            -Path "CHANGELOG.md" `
+            -Value $content `
+            -Encoding UTF8
+
+          Write-Host "CHANGELOG.md updated."
+
+      # ------------------------------------------------------------
+      # Commit changelog, open a PR, and merge it
+      # ------------------------------------------------------------
+      - name: Commit changelog and merge PR
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          BASE_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add CHANGELOG.md
+
+          git diff --cached --quiet
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "No changelog changes detected."
+            exit 0
+          }
+
+          $branch = "changelog/pr-$env:PR_NUMBER-run-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+
+          git checkout -b $branch
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create branch $branch."
+          }
+
+          git commit `
+            -m "docs: update changelog for PR #$env:PR_NUMBER"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Git commit failed."
+          }
+
+          git push origin $branch
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Git push failed."
+          }
+
+          $pullRequestUrl = gh pr create `
+            --base $env:BASE_BRANCH `
+            --head $branch `
+            --title "docs: update changelog for PR #$env:PR_NUMBER" `
+            --body "Automated changelog entry generated for PR #$env:PR_NUMBER: $env:PR_TITLE"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to create pull request."
+          }
+
+          if ([string]::IsNullOrWhiteSpace($pullRequestUrl)) {
+            throw "GitHub CLI did not return the created pull request URL."
+          }
+
+          # Keep both changelog edits when syncing concurrent Production changes.
+          Add-Content `
+            -Path ".git/info/attributes" `
+            -Value "CHANGELOG.md merge=union"
+
+          git fetch origin $env:BASE_BRANCH
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to fetch base branch $env:BASE_BRANCH."
+          }
+
+          git merge --no-edit "origin/$env:BASE_BRANCH"
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to merge base branch $env:BASE_BRANCH into $branch."
+          }
+
+          git push origin $branch
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to push the changelog branch after syncing."
+          }
+
+          gh pr merge $pullRequestUrl --merge --delete-branch
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to merge pull request $pullRequestUrl."
+          }
